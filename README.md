@@ -1,26 +1,34 @@
-# React + Flask SOLID Architecture
+# Censo Agrícola — Load Balancer com Nginx
 
-Frontend: ReactJS
-Backend: Flask (Clean Architecture + SOLID)
-Database: PostgreSQL
+Aplicação React compilada e servida por cinco nós Nginx, com outro Nginx na
+frente distribuindo as requisições em Round Robin. A API Flask e o PostgreSQL
+continuam separados; as requisições `/api/*` passam pelo balanceador até a API.
 
-Tema: Censo Agrícola
+## Estrutura relevante
+
+```text
+build/                 Aplicação React compilada (gerada pelo Vite)
+nginx.conf             Configuração principal do Nginx balanceador
+default.conf           Upstream de cinco nós e roteamento do balanceador
+frontend/node.conf     Configuração dos servidores que hospedam o React
+```
+
+O diretório `build/` é gerado a partir do código em `frontend/src`. Os arquivos
+de configuração do balanceador são montados do host como volumes somente
+leitura nos caminhos `/etc/nginx/nginx.conf` e
+`/etc/nginx/conf.d/default.conf`.
 
 ## Executar com Docker
 
-O Compose é usado somente para iniciar o PostgreSQL. As imagens e os containers
-do backend e frontend são construídos e iniciados separadamente, mas conectados
-à rede Docker `censo-network`.
+Execute os comandos a partir da raiz do repositório. O Docker Compose é usado
+para iniciar o PostgreSQL; os demais containers são criados com comandos
+`docker` básicos.
 
-Na raiz do projeto, inicie e aguarde o banco:
+### 1. Iniciar o banco e a API
 
 ```sh
 docker compose up -d --wait db
-```
 
-Construa e execute a API:
-
-```sh
 docker build -t censo-backend ./backend
 docker run -d --name backend --network censo-network \
   -e DB_USER=user \
@@ -32,18 +40,110 @@ docker run -d --name backend --network censo-network \
   censo-backend
 ```
 
-Construa e execute o frontend:
+### 2. Compilar o React
 
 ```sh
-docker build -t censo-frontend ./frontend
-docker run -d --name frontend --network censo-network -p 8080:80 censo-frontend
+npm --prefix frontend ci
+npm --prefix frontend run build
 ```
 
-Acesse `http://localhost:8080`. O frontend encaminha as chamadas `/api/*` para
-a API no container `backend`; o endpoint de usuários está disponível em
-`http://localhost:8080/api/users` (ou diretamente em `http://localhost:5000/users`).
-Para consultar o estado do banco, use `docker compose ps`.
+O Vite grava o resultado no diretório `build/` na raiz do projeto.
 
-Para remover os containers da aplicação, use `docker rm -f frontend backend`.
-Para parar o banco, use `docker compose down`. Os dados permanecem no volume
-`postgres_data`; use `docker compose down -v` somente se também quiser apagá-los.
+### 3. Iniciar os cinco nós da aplicação
+
+Todos os nós compartilham o mesmo build somente leitura e a configuração que
+serve a aplicação React:
+
+```sh
+docker run -d --name frontend-1 --network censo-network \
+  -v "$PWD/build:/usr/share/nginx/html:ro" \
+  -v "$PWD/frontend/node.conf:/etc/nginx/conf.d/default.conf:ro" \
+  nginx:alpine
+
+docker run -d --name frontend-2 --network censo-network \
+  -v "$PWD/build:/usr/share/nginx/html:ro" \
+  -v "$PWD/frontend/node.conf:/etc/nginx/conf.d/default.conf:ro" \
+  nginx:alpine
+
+docker run -d --name frontend-3 --network censo-network \
+  -v "$PWD/build:/usr/share/nginx/html:ro" \
+  -v "$PWD/frontend/node.conf:/etc/nginx/conf.d/default.conf:ro" \
+  nginx:alpine
+
+docker run -d --name frontend-4 --network censo-network \
+  -v "$PWD/build:/usr/share/nginx/html:ro" \
+  -v "$PWD/frontend/node.conf:/etc/nginx/conf.d/default.conf:ro" \
+  nginx:alpine
+
+docker run -d --name frontend-5 --network censo-network \
+  -v "$PWD/build:/usr/share/nginx/html:ro" \
+  -v "$PWD/frontend/node.conf:/etc/nginx/conf.d/default.conf:ro" \
+  nginx:alpine
+```
+
+### 4. Iniciar o balanceador
+
+```sh
+docker run -d --name censo-lb --network censo-network -p 8080:80 \
+  -v "$PWD/nginx.conf:/etc/nginx/nginx.conf:ro" \
+  -v "$PWD/default.conf:/etc/nginx/conf.d/default.conf:ro" \
+  nginx:alpine
+```
+
+Acesse a aplicação em <http://localhost:8080>. O endpoint da API fica em
+<http://localhost:8080/api/users>.
+
+## Verificação
+
+Consulte os containers e faça várias requisições:
+
+```sh
+docker ps
+curl -i http://localhost:8080/
+curl -i http://localhost:8080/api/users
+
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  curl -sS -o /dev/null http://localhost:8080/
+done
+```
+
+O Nginx usa Round Robin por padrão quando os servidores são listados em um
+bloco `upstream` sem outro método de balanceamento. Confira o endereço do nó
+selecionado e o IP recebido pelo balanceador nos logs:
+
+```sh
+docker logs censo-lb
+docker logs frontend-1
+docker logs frontend-2
+docker logs frontend-3
+docker logs frontend-4
+docker logs frontend-5
+```
+
+O balanceador encaminha `X-Real-IP` e `X-Forwarded-For` para os nós e para a
+API. O IP registrado é o endereço que o Nginx observa na conexão; se houver
+outro proxy ou NAT antes dele, o endereço pode ser o desse intermediário.
+
+## Configurações
+
+- `nginx.conf`: configuração principal, logs e inclusão dos arquivos de
+  servidor.
+- `default.conf`: cinco nós no upstream, distribuição Round Robin e proxy da
+  API.
+- `frontend/node.conf`: servidor estático com fallback para `index.html`, para
+  suportar rotas do React.
+
+Após alterar qualquer configuração montada, recrie o container do balanceador
+ou reinicie-o para que o Nginx carregue os arquivos atualizados. Após alterar
+o React, gere o build novamente; os nós compartilham o diretório `build/`
+montado do host.
+
+## Encerrar
+
+```sh
+docker rm -f censo-lb frontend-1 frontend-2 frontend-3 frontend-4 frontend-5 backend
+docker compose down
+```
+
+Os dados do PostgreSQL permanecem no volume `postgres_data`. Use
+`docker compose down -v` somente se também quiser apagá-los.
